@@ -1,0 +1,96 @@
+import { describe, expect, it } from "bun:test";
+import { markdownToStorage, storageToMarkdown } from "./markdown.js";
+
+// Public, synthetic storage only. Cloud adds attributes to every task element.
+const task = (body: string, status = "incomplete") =>
+  `<ac:task ac:local-id="task"><ac:task-id>123</ac:task-id><ac:task-uuid>fixture-uuid</ac:task-uuid><ac:task-status ac:local-id="status">${status}</ac:task-status><ac:task-body ac:local-id="body">${body}</ac:task-body></ac:task>`;
+const list = (body: string) => `<ac:task-list ac:local-id="list">${body}</ac:task-list>`;
+const taskLines = (markdown: string) => markdown.split("\n").filter(line => /^\s*[*+-] +\[[ x]\]/.test(line));
+
+// Ignore Turndown's bullet spacing, but retain task state, order and depth.
+const taskShape = (markdown: string) => taskLines(markdown).map(line => {
+  const match = /^(\s*)[*+-] +\[([ x])\] *(.*)$/.exec(line)!;
+  return { depth: match[1].length / 4, done: match[2] === "x", body: match[3].trim() };
+});
+
+describe("native Confluence task-list import", () => {
+  it("accepts attributes, completion states, empty and missing bodies without leaking metadata", () => {
+    const storage = list(task("Open") + task("Done", " Complete ") +
+      '<ac:task data-id="empty"><ac:task-status>incomplete</ac:task-status><ac:task-body ac:local-id="empty"/></ac:task>' +
+      '<ac:task><ac:task-id>456</ac:task-id><ac:task-status>complete</ac:task-status></ac:task>');
+    const markdown = storageToMarkdown(storage);
+    expect(taskShape(markdown)).toEqual([
+      { depth: 0, done: false, body: "Open" },
+      { depth: 0, done: true, body: "Done" },
+      { depth: 0, done: false, body: "" },
+      { depth: 0, done: true, body: "" },
+    ]);
+    expect(markdown).not.toContain("fixture-uuid");
+    expect(markdown).not.toContain("123");
+    expect(markdown).not.toContain("456");
+  });
+
+  it("attaches sibling task-lists to their preceding task at every depth", () => {
+    const storage = list(task("Parent") + "\n" + list(task("Child", "complete") +
+      list(task("Grandchild")) + task("Second child")) + task("Next parent", "complete"));
+    expect(taskShape(storageToMarkdown(storage))).toEqual([
+      { depth: 0, done: false, body: "Parent" },
+      { depth: 1, done: true, body: "Child" },
+      { depth: 2, done: false, body: "Grandchild" },
+      { depth: 1, done: false, body: "Second child" },
+      { depth: 0, done: true, body: "Next parent" },
+    ]);
+  });
+
+  it("preserves body-nested tasks and text after them as parent content", () => {
+    const markdown = storageToMarkdown(list(task("Before" + list(task("Child", "complete")) + "After <strong>bold</strong>")));
+    expect(taskShape(markdown)).toEqual([
+      { depth: 0, done: false, body: "Before" },
+      { depth: 1, done: true, body: "Child" },
+    ]);
+    expect(markdown).toMatch(/\n    After \*\*bold\*\*/);
+    expect(markdown.indexOf("Before")).toBeLessThan(markdown.indexOf("Child"));
+    expect(markdown.indexOf("Child")).toBeLessThan(markdown.indexOf("After"));
+  });
+
+  it("preserves inline code, links, entities and formatting through the existing renderer", () => {
+    const body = '<strong>Bold</strong> <em>italic</em> <code>x &lt; y &amp;&amp; z</code> <a href="https://example.com/?a=1&amp;b=2">link</a>';
+    const markdown = storageToMarkdown(list(task(body)));
+    expect(taskShape(markdown)[0].body).toBe('**Bold** *italic* `x < y && z` [link](https://example.com/?a=1&b=2)');
+    // The existing flat-task push path still round-trips formatting and state.
+    expect(taskShape(storageToMarkdown(markdownToStorage(markdown)))).toEqual(taskShape(markdown));
+  });
+
+  it("keeps 22 synthetic tasks, 13 nested tasks, six lists and an empty task in document order", () => {
+    const leaf = (start: number, count: number) => Array.from({ length: count }, (_, i) => task(`Item ${start + i}`, (start + i) % 2 ? "complete" : "incomplete")).join("");
+    const storage = '<p>Before</p>' + list(leaf(0, 2) + list(leaf(2, 5)) + leaf(7, 2) + list(leaf(9, 4)) + leaf(13, 2) + list(leaf(15, 4)) + leaf(19, 1)) + '<p>Between</p>' + list(task("Item 20")) + '<p>Between again</p>' + list(task("")) + '<p>After</p>';
+    expect((storage.match(/<ac:task-list\b/g) ?? []).length).toBe(6);
+    const markdown = storageToMarkdown(storage);
+    const shape = taskShape(markdown);
+    expect(shape).toHaveLength(22);
+    expect(shape.filter(t => t.depth === 1)).toHaveLength(13);
+    expect(shape.filter(t => !t.body)).toHaveLength(1);
+    expect(shape.map(t => t.body)).toEqual([...Array.from({ length: 21 }, (_, i) => `Item ${i}`), ""]);
+    expect(shape.slice(0, 21).map(t => t.done)).toEqual(Array.from({ length: 21 }, (_, i) => Boolean(i % 2)));
+    expect(markdown).toStartWith("Before\n");
+    expect(markdown).toEndWith("After\n");
+    expect(markdown).toContain("Between again");
+  });
+
+  it("does not interpret tag examples in comments, CDATA, code or quoted attributes as list boundaries", () => {
+    const markdown = storageToMarkdown(list(task('<code>&lt;ac:task-list&gt;</code><!-- <ac:task-list> --> <span title="a &gt; b">text</span>')));
+    expect(taskShape(markdown)).toEqual([{ depth: 0, done: false, body: "`<ac:task-list>` text" }]);
+    const code = '<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[<ac:task-list>example</ac:task-list>]]></ac:plain-text-body></ac:structured-macro>';
+    expect(storageToMarkdown(code + list(task("Actual")))).toContain("<ac:task-list>example</ac:task-list>");
+    expect(taskShape(storageToMarkdown(code + list(task("Actual"))))).toHaveLength(1);
+  });
+
+  it("retains attachments and macros inside task bodies", () => {
+    const body = '<ac:image><ri:attachment ri:filename="diagram.png"/></ac:image> <ac:structured-macro ac:name="status"><ac:parameter ac:name="title">Ready</ac:parameter><ac:parameter ac:name="colour">Green</ac:parameter></ac:structured-macro>';
+    const markdown = storageToMarkdown(list(task(body)));
+    expect(markdown).toContain("![");
+    expect(markdown).toContain("diagram.png");
+    expect(markdown).toContain("Ready");
+    expect(taskShape(markdown)).toHaveLength(1);
+  });
+});
