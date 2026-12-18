@@ -46,7 +46,7 @@ import { sha256HexOfUtf8 } from "./sha256.js";
 import { encodeBase64, decodeBase64 } from "@atlcli/core";
 import { stripFrontmatter } from "./frontmatter.js";
 import { normalizeEmojiShortName } from "./emoji-projection.js";
-import { parseXml, type XmlElement } from "./export-blocks.js";
+import { parseXml, type XmlElement, type XmlNode } from "./export-blocks.js";
 import { decodeHTML } from "entities";
 import { mentionIdFromAttributes, STORAGE_MENTION_PATTERN, USERKEY_MENTION_PREFIX } from "./mention-ids.js";
 
@@ -1577,10 +1577,94 @@ function elementText(node: XmlElement): string {
   return node.children.map((c) => (c.type === "text" ? c.text : elementText(c))).join("");
 }
 
-/**
- * Preprocess Confluence storage to convert macros to placeholder HTML
- * that turndown can process.
- */
+/** Convert only balanced native task-list fragments, leaving other storage untouched. */
+function convertNativeTaskLists(storage: string): string {
+  // Skip comments/CDATA and respect quoted attributes while locating list bounds.
+  // Parsing the fragment then gives each task its OWN status and body, even when
+  // another task-list occurs inside that body (or after it, as a task child).
+  const tags = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\/?[\w:-]+(?:"[^"]*"|'[^']*'|[^'">])*?>/g;
+  let depth = 0;
+  let start = 0;
+  let copied = 0;
+  let result = "";
+  for (const match of storage.matchAll(tags)) {
+    const tag = match[0];
+    if (!/^<\/?ac:task-list(?=[\s/>])/i.test(tag)) continue;
+    const closing = tag.startsWith("</");
+    const selfClosing = /\/\s*>$/.test(tag);
+    if (!closing && depth === 0) start = match.index;
+    if (!closing && !selfClosing) depth++;
+    if (closing) {
+      if (depth === 0) continue;
+      depth--;
+    }
+    if (depth !== 0) continue;
+    const end = match.index + tag.length;
+    result += storage.slice(copied, start);
+    // The shared parser terminates tags at the first `>`, even inside quotes.
+    // Normalize only literal delimiters in quoted tag attributes; leave entities,
+    // text, comments and CDATA untouched so parseXml still decodes exactly once.
+    const fragment = storage.slice(start, end).replace(tags, (tag) =>
+      tag.startsWith("<!") ? tag : tag.replace(/"[^"]*"|'[^']*'/g, (value) => value.replace(/>/g, "&gt;")));
+    result += parseXml(fragment).map(renderNativeTaskNode).join("");
+    copied = end;
+  }
+  return result + storage.slice(copied);
+}
+
+function renderNativeTaskNode(node: XmlNode): string {
+  if (node.type === "text") return escapeHtml(node.text);
+  const children = () => node.children.map(renderNativeTaskNode).join("");
+  if (node.name === "ac:task-list") {
+    let items = "";
+    for (const child of node.children) {
+      if (child.type === "text" && !child.text.trim()) continue;
+      const rendered = renderNativeTaskNode(child);
+      // Confluence also nests lists as siblings of the preceding task, not
+      // inside its body. HTML requires that list to live inside the owning li.
+      if (child.type === "element" && child.name === "ac:task-list" && items.endsWith("</li>")) {
+        items = items.slice(0, -5) + rendered + "</li>";
+      } else {
+        items += rendered;
+      }
+    }
+    return `<ul class="task-list">${items}</ul>`;
+  }
+  if (node.name === "ac:task") {
+    const status = node.children.find((child): child is XmlElement =>
+      child.type === "element" && child.name === "ac:task-status");
+    const complete = status && elementText(status).trim().toLowerCase() === "complete";
+    const body = node.children.filter((child) => child.type === "element" &&
+      (child.name === "ac:task-body" || child.name === "ac:task-list"))
+      .map(renderNativeTaskNode).join("");
+    return `<li><input type="checkbox"${complete ? " checked" : ""}> ${body}</li>`;
+  }
+  if (node.name === "ac:task-body") {
+    // Text after a nested list belongs to the parent task, not its last child.
+    let result = "";
+    let afterList = false;
+    let trailing = "";
+    for (const child of node.children) {
+      const rendered = renderNativeTaskNode(child);
+      if (child.type === "element" && child.name === "ac:task-list") {
+        if (trailing) result += `<div>${trailing}</div>`;
+        result += rendered;
+        trailing = "";
+        afterList = true;
+      } else if (afterList) trailing += rendered;
+      else result += rendered;
+    }
+    return result + (trailing ? `<div>${trailing}</div>` : "");
+  }
+  const attrs = Object.entries(node.attrs).map(([key, value]) => ` ${key}="${escapeHtml(value)}"`).join("");
+  if (node.name.includes(":") && node.children.length === 0) return `<${node.name}${attrs}/>`;
+  // The XML parser can retain children under an unclosed HTML input. Emit
+  // those after the void element rather than dropping their text/formatting.
+  if (node.name === "input") return `<input${attrs}>${children()}`;
+  if (["br", "hr", "img"].includes(node.name)) return `<${node.name}${attrs}>`;
+  return `<${node.name}${attrs}>${children()}</${node.name}>`;
+}
+
 function preprocessStorageMacros(storage: string, options?: ConversionOptions): string {
   // Decode only self-contained, supported Mermaid macros. Everything else
   // continues to the raw-XML preservation path below, including v2 attachments.
@@ -2369,30 +2453,8 @@ function convertStorageElements(storage: string, options?: ConversionOptions): s
     }
   );
 
-  // Convert ac:task-list (Confluence native tasks) to HTML checkbox list
-  // This allows turndown's taskList rule to convert them to markdown task syntax
-  storage = storage.replace(
-    /<ac:task-list>([\s\S]*?)<\/ac:task-list>/gi,
-    (_, inner) => {
-      // Extract all tasks from the task list
-      const taskItems: string[] = [];
-      const taskRegex = /<ac:task>([\s\S]*?)<\/ac:task>/gi;
-      let taskMatch;
-      while ((taskMatch = taskRegex.exec(inner)) !== null) {
-        const taskContent = taskMatch[1];
-        // Extract status (complete/incomplete)
-        const statusMatch = taskContent.match(/<ac:task-status>([^<]*)<\/ac:task-status>/i);
-        const isComplete = statusMatch && statusMatch[1].toLowerCase() === "complete";
-        // Extract task body - may contain HTML like spans
-        const bodyMatch = taskContent.match(/<ac:task-body>([\s\S]*?)<\/ac:task-body>/i);
-        const body = bodyMatch ? bodyMatch[1] : "";
-        // Create checkbox input
-        const checkbox = isComplete ? '<input type="checkbox" checked>' : '<input type="checkbox">';
-        taskItems.push(`<li>${checkbox} ${body}</li>`);
-      }
-      return `<ul class="task-list">${taskItems.join("")}</ul>`;
-    }
-  );
+  // Keep native task hierarchy; Turndown handles the resulting checkbox lists.
+  storage = convertNativeTaskLists(storage);
 
   // Convert ac:image with ri:attachment (image attachments), whatever the
   // attribute order and whichever element carries ac:alt:
