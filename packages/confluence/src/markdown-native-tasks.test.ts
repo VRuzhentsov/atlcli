@@ -61,6 +61,36 @@ describe("native Confluence task-list import", () => {
     expect(taskShape(storageToMarkdown(markdownToStorage(markdown)))).toEqual(taskShape(markdown));
   });
 
+  for (const quote of ['"', "'"]) {
+    for (const delimiter of [">", "&gt;", "&amp;gt;"]) {
+      it(`preserves ${delimiter} in ${quote}-quoted link and non-link attributes`, () => {
+        const otherQuote = quote === '"' ? "'" : '"';
+        const body = `<span title=${quote}a ${delimiter} b ${otherQuote}quoted${otherQuote}${quote}><strong>text</strong></span> ` +
+          `<a title=${quote}a ${delimiter} b${quote} href=${quote}https://example.com/?q=a${delimiter}b&amp;c=2${quote}>link</a>`;
+        const expectedBody = `**text** [link](https://example.com/?q=a${delimiter === "&amp;gt;" ? "&gt;" : "\\>"}b&c=2 "a ${delimiter === "&amp;gt;" ? "&gt;" : ">"} b")`;
+        // Previously supported un-attributed flat lists must not regress either.
+        const flat = `<ac:task-list><ac:task><ac:task-status>incomplete</ac:task-status><ac:task-body>${body}</ac:task-body></ac:task></ac:task-list>`;
+        expect(taskShape(storageToMarkdown(flat))).toEqual([
+          { depth: 0, done: false, body: expectedBody },
+        ]);
+        expect(taskShape(storageToMarkdown(list(task("Parent") + list(task(body, "complete")) + task(""))))).toEqual([
+          { depth: 0, done: false, body: "Parent" },
+          { depth: 1, done: true, body: expectedBody },
+          { depth: 0, done: false, body: "" },
+        ]);
+      });
+    }
+  }
+
+  it("leaves text, comments and CDATA untouched while normalizing quoted attributes", () => {
+    const body = '<span title="a > b">text &gt; &amp;gt;</span><!-- title="a > b" -->' +
+      '<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[<span title="a > b"> &gt; &amp;]]></ac:plain-text-body></ac:structured-macro>';
+    const markdown = storageToMarkdown(list(task(body)));
+    expect(taskShape(markdown)[0]).toEqual({ depth: 0, done: false, body: "text > &gt;" });
+    expect(markdown).toContain('<span title="a > b"> &gt; &amp;');
+    expect(markdown).not.toContain('<!--');
+  });
+
   it("keeps 22 synthetic tasks, 13 nested tasks, six lists and an empty task in document order", () => {
     const leaf = (start: number, count: number) => Array.from({ length: count }, (_, i) => task(`Item ${start + i}`, (start + i) % 2 ? "complete" : "incomplete")).join("");
     const storage = '<p>Before</p>' + list(leaf(0, 2) + list(leaf(2, 5)) + leaf(7, 2) + list(leaf(9, 4)) + leaf(13, 2) + list(leaf(15, 4)) + leaf(19, 1)) + '<p>Between</p>' + list(task("Item 20")) + '<p>Between again</p>' + list(task("")) + '<p>After</p>';

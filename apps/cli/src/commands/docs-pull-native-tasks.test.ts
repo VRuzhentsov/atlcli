@@ -10,7 +10,7 @@ const PAGE_ID = "78002";
 const task = (body: string, status = "incomplete") => `<ac:task ac:local-id="task"><ac:task-id>1</ac:task-id><ac:task-uuid>synthetic</ac:task-uuid><ac:task-status>${status}</ac:task-status><ac:task-body ac:local-id="body">${body}</ac:task-body></ac:task>`;
 const list = (body: string) => `<ac:task-list ac:local-id="list">${body}</ac:task-list>`;
 const storage = "<p>Before</p>" + list(task("Parent <strong>bold</strong>") +
-  list(task('<code>x &amp; y</code> <a href="https://example.com">link</a>', "complete")) +
+  list(task(`<code>x &amp; y</code> <span title='a > b "quoted"'>text</span> <a href="https://example.com/?q=a>b&amp;c=2">link</a> <a href='https://example.com/?q=a&gt;b&amp;c=2'>encoded</a>`, "complete")) +
   task("")) + "<p>After</p>";
 let server: ReturnType<typeof Bun.serve>;
 let sandbox: string;
@@ -83,7 +83,8 @@ it("normal docs pull preserves attributed nested tasks and its unchanged replay 
   expect(files).toHaveLength(1);
   const first = await readFile(join(tree, files[0]), "utf8");
   expect(first).toContain("[ ]  Parent **bold**");
-  expect(first).toMatch(/^    [*+-] +\[x\] +`x & y` \[link\]\(https:\/\/example.com\)/m);
+  expect(first).toContain('`x & y` text [link](https://example.com/?q=a\\>b&c=2) [encoded](https://example.com/?q=a\\>b&c=2)');
+  expect(first).toMatch(/^    [*+-] +\[x\] +`x & y` text /m);
   expect(first.match(/^\s*[*+-] +\[[ x]\]/gm)).toHaveLength(3);
   expect(first).toMatch(/^[*+-] +\[ \]\s*$/m);
   await cli(["wiki", "docs", "pull", "--skip-user-check"]);

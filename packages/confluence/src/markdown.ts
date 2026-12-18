@@ -1601,7 +1601,12 @@ function convertNativeTaskLists(storage: string): string {
     if (depth !== 0) continue;
     const end = match.index + tag.length;
     result += storage.slice(copied, start);
-    result += parseXml(storage.slice(start, end)).map(renderNativeTaskNode).join("");
+    // The shared parser terminates tags at the first `>`, even inside quotes.
+    // Normalize only literal delimiters in quoted tag attributes; leave entities,
+    // text, comments and CDATA untouched so parseXml still decodes exactly once.
+    const fragment = storage.slice(start, end).replace(tags, (tag) =>
+      tag.startsWith("<!") ? tag : tag.replace(/"[^"]*"|'[^']*'/g, (value) => value.replace(/>/g, "&gt;")));
+    result += parseXml(fragment).map(renderNativeTaskNode).join("");
     copied = end;
   }
   return result + storage.slice(copied);
