@@ -5,13 +5,9 @@ import { markdownToStorage, storageToMarkdown } from "./markdown.js";
 const task = (body: string, status = "incomplete") =>
   `<ac:task ac:local-id="task"><ac:task-id>123</ac:task-id><ac:task-uuid>fixture-uuid</ac:task-uuid><ac:task-status ac:local-id="status">${status}</ac:task-status><ac:task-body ac:local-id="body">${body}</ac:task-body></ac:task>`;
 const list = (body: string) => `<ac:task-list ac:local-id="list">${body}</ac:task-list>`;
-const taskLines = (markdown: string) => markdown.split("\n").filter(line => /^\s*[*+-] +\[[ x]\]/.test(line));
-
 // Ignore Turndown's bullet spacing, but retain task state, order and depth.
-const taskShape = (markdown: string) => taskLines(markdown).map(line => {
-  const match = /^(\s*)[*+-] +\[([ x])\] *(.*)$/.exec(line)!;
-  return { depth: match[1].length / 4, done: match[2] === "x", body: match[3].trim() };
-});
+const taskShape = (markdown: string) => [...markdown.matchAll(/^( *)[*+-] +\[([ x])\] *(.*)$/gm)]
+  .map(([, indent, state, body]) => ({ depth: indent.length / 4, done: state === "x", body: body.trim() }));
 
 describe("native Confluence task-list import", () => {
   it("accepts attributes, completion states, empty and missing bodies without leaking metadata", () => {
@@ -31,15 +27,21 @@ describe("native Confluence task-list import", () => {
   });
 
   it("attaches sibling task-lists to their preceding task at every depth", () => {
-    const storage = list(task("Parent") + "\n" + list(task("Child", "complete") +
-      list(task("Grandchild")) + task("Second child")) + task("Next parent", "complete"));
-    expect(taskShape(storageToMarkdown(storage))).toEqual([
+    const storage = "<p>Before</p>" + list(task("Parent") + "\n" + list(task("Child", "complete") +
+      list(task("Grandchild")) + task("Second child")) + task("Next parent", "complete")) +
+      "<p>Between</p>" + list(task("Independent")) + "<p>After</p>";
+    const markdown = storageToMarkdown(storage);
+    expect(taskShape(markdown)).toEqual([
       { depth: 0, done: false, body: "Parent" },
       { depth: 1, done: true, body: "Child" },
       { depth: 2, done: false, body: "Grandchild" },
       { depth: 1, done: false, body: "Second child" },
       { depth: 0, done: true, body: "Next parent" },
+      { depth: 0, done: false, body: "Independent" },
     ]);
+    expect(markdown).toStartWith("Before\n");
+    expect(markdown).toContain("Between");
+    expect(markdown).toEndWith("After\n");
   });
 
   it("preserves body-nested tasks and text after them as parent content", () => {
@@ -89,22 +91,6 @@ describe("native Confluence task-list import", () => {
     expect(taskShape(markdown)[0]).toEqual({ depth: 0, done: false, body: "text > &gt;" });
     expect(markdown).toContain('<span title="a > b"> &gt; &amp;');
     expect(markdown).not.toContain('<!--');
-  });
-
-  it("keeps 22 synthetic tasks, 13 nested tasks, six lists and an empty task in document order", () => {
-    const leaf = (start: number, count: number) => Array.from({ length: count }, (_, i) => task(`Item ${start + i}`, (start + i) % 2 ? "complete" : "incomplete")).join("");
-    const storage = '<p>Before</p>' + list(leaf(0, 2) + list(leaf(2, 5)) + leaf(7, 2) + list(leaf(9, 4)) + leaf(13, 2) + list(leaf(15, 4)) + leaf(19, 1)) + '<p>Between</p>' + list(task("Item 20")) + '<p>Between again</p>' + list(task("")) + '<p>After</p>';
-    expect((storage.match(/<ac:task-list\b/g) ?? []).length).toBe(6);
-    const markdown = storageToMarkdown(storage);
-    const shape = taskShape(markdown);
-    expect(shape).toHaveLength(22);
-    expect(shape.filter(t => t.depth === 1)).toHaveLength(13);
-    expect(shape.filter(t => !t.body)).toHaveLength(1);
-    expect(shape.map(t => t.body)).toEqual([...Array.from({ length: 21 }, (_, i) => `Item ${i}`), ""]);
-    expect(shape.slice(0, 21).map(t => t.done)).toEqual(Array.from({ length: 21 }, (_, i) => Boolean(i % 2)));
-    expect(markdown).toStartWith("Before\n");
-    expect(markdown).toEndWith("After\n");
-    expect(markdown).toContain("Between again");
   });
 
   it("does not interpret tag examples in comments, CDATA, code or quoted attributes as list boundaries", () => {

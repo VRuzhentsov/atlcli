@@ -248,19 +248,9 @@ Native checkbox support:
 
 Converts to Confluence's native task list format with proper checkboxes.
 
-When pulling existing pages, native tasks retain their completion state, body
-formatting and nesting, including Cloud storage with `ac:local-id` attributes.
-Empty tasks remain visible as unchecked or checked items. For example, an
-existing page with a parent and a completed child imports as:
-
-```markdown
-- [ ] Review release
-    - [x] Check `build` output and [release notes](https://example.com/releases)
-```
-
-This describes import (`wiki docs pull`), not a guarantee of nested or empty-task
-push round-trips. Review those tasks before pushing: the Markdown-to-storage
-conversion has separate limitations for nested and empty task lists.
+`wiki docs pull` preserves attributed native tasks, completion states, inline
+formatting, nesting and empty tasks. This is import support only: nested and
+empty tasks have separate Markdown-to-storage limitations. Review before pushing.
 
 ## Date Macro
 
