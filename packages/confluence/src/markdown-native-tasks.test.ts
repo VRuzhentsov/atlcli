@@ -9,6 +9,60 @@ const list = (body: string) => `<ac:task-list ac:local-id="list">${body}</ac:tas
 const taskShape = (markdown: string) => [...markdown.matchAll(/^( *)[*+-] +\[([ x])\] *(.*)$/gm)]
   .map(([, indent, state, body]) => ({ depth: indent.length / 4, done: state === "x", body: body.trim() }));
 
+describe("native Confluence task-list export", () => {
+  it("round-trips nested, checked and empty tasks through the existing inline renderer", () => {
+    const markdown = "- [ ] Parent **bold**\n" +
+      "    - [x] `code` [link](https://example.com/?a=1&b=2)\n" +
+      "        - [X]\n    - [ ]\n- [x] Last\n- [ ]\n";
+    const storage = markdownToStorage(markdown);
+    expect(storage.match(/<ac:task>/g)).toHaveLength(6);
+    expect(storage.match(/<ac:task-status>complete<\/ac:task-status>/g)).toHaveLength(3);
+    expect(storage).toContain("<strong>bold</strong>");
+    expect(storage).toContain("<code>code</code>");
+    expect(storage).not.toMatch(/<\/?(?:ul|li|label|input)\b/);
+    const pulled = storageToMarkdown(storage);
+    const expected = [
+      { depth: 0, done: false, body: "Parent **bold**" },
+      { depth: 1, done: true, body: "`code` [link](https://example.com/?a=1&b=2)" },
+      { depth: 2, done: true, body: "" },
+      { depth: 1, done: false, body: "" },
+      { depth: 0, done: true, body: "Last" },
+      { depth: 0, done: false, body: "" },
+    ];
+    expect(taskShape(pulled)).toEqual(expected);
+    expect(taskShape(storageToMarkdown(markdownToStorage(pulled)))).toEqual(expected);
+  });
+
+  it("retains mixed ordinary items, loose task paragraphs and non-task marker examples", () => {
+    const markdown = "- ordinary\n- [ ] Parent\n\n    continuation\n\n    - [x] Child\n\n    tail\n\n- other\n";
+    const storage = markdownToStorage(markdown);
+    const pulled = storageToMarkdown(storage);
+    expect(storage).toMatch(/<li>\s*<p>ordinary<\/p>/);
+    expect(storage).toMatch(/<li>\s*<p>other<\/p>/);
+    expect(taskShape(pulled)).toEqual([
+      { depth: 0, done: false, body: "Parent" },
+      { depth: 1, done: true, body: "Child" },
+    ]);
+    expect(pulled).toMatch(/\n    continuation/);
+    expect(pulled).toMatch(/\n    tail/);
+    const examples = markdownToStorage("- \\[ ] literal\n- `[ ] code`\n\n```text\n- [x] example\n```\n");
+    expect(examples).not.toContain("<ac:task>");
+    expect(examples).toContain("<code>[ ] code</code>");
+    expect(examples).toContain("- [x] example");
+  });
+
+  it("handles alternate bullet markers and preserves numbering of ordinary ordered siblings", () => {
+    for (const bullet of ["+", "*", "1."]) {
+      expect(taskShape(storageToMarkdown(markdownToStorage(`${bullet} [ ]\n${bullet} [X]\n`))))
+        .toEqual([{ depth: 0, done: false, body: "" }, { depth: 0, done: true, body: "" }]);
+    }
+    const storage = markdownToStorage("3. before\n4. [ ] task\n5. after\n");
+    expect(storage).toContain('<ol start="3">');
+    expect(storage).toContain('<ol start="5">');
+    expect(storageToMarkdown(storage)).toContain("5.  after");
+  });
+});
+
 describe("native Confluence task-list import", () => {
   it("accepts attributes, completion states, empty and missing bodies without leaking metadata", () => {
     const storage = list(task("Open") + task("Done", " Complete ") +

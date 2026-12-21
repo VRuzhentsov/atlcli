@@ -132,6 +132,9 @@ writes `id` and `title`, and the page title on push comes from frontmatter
 `title`, not from the filename or the H1. Changing `title` renames the page.
 Version tracking lives in `.atlcli/`, not in the file.
 
+Native tasks use `- [ ]` and `- [x]`; pull/push preserve nested and empty
+checkboxes and inline formatting. Indent child tasks beneath their parent.
+
 Directory layout mirrors the Confluence hierarchy:
 
 | Confluence | Local |

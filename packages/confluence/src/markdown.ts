@@ -1,6 +1,5 @@
 import { mermaidMacroSource } from "./mermaid-macro.js";
 import MarkdownIt from "markdown-it";
-import taskLists from "markdown-it-task-lists";
 import sub from "markdown-it-sub";
 import sup from "markdown-it-sup";
 import TurndownService from "turndown";
@@ -116,9 +115,68 @@ const md = new MarkdownIt({
   // curly quotes are also wrong for most other languages.
   typographer: false,
 })
-  .use(taskLists, { label: true, labelAfter: false })
   .use(sub)  // ~subscript~
   .use(sup); // ^superscript^
+
+// Use the parser's balanced list tokens, not HTML regexes: nested lists and
+// empty checkboxes must remain distinct tasks. Inline rendering stays unchanged.
+md.core.ruler.after("inline", "confluence-task-lists", (state) => {
+  const { tokens } = state;
+  const ends = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].nesting === 1) stack.push(i);
+    else if (tokens[i].nesting === -1) ends.set(stack.pop()!, i);
+  }
+  const raw = (index: number, content: string) => {
+    tokens[index].type = "html_block";
+    tokens[index].content = content;
+    tokens[index].nesting = 0;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].type !== "bullet_list_open" && tokens[i].type !== "ordered_list_open") continue;
+    const end = ends.get(i)!;
+    const items: { start: number; end: number; marker: RegExpMatchArray | null }[] = [];
+    for (let j = i + 1; j < end; j = ends.get(j)! + 1) {
+      const inline = tokens[j + 2];
+      const marker = tokens[j + 1]?.type === "paragraph_open" && inline?.type === "inline" &&
+        inline.children?.[0]?.type === "text" && /^\[([ xX])\](?:[ \t]+|$)/.test(inline.content)
+        ? inline.children[0].content.match(/^\[([ xX])\](?:[ \t]+|$)/) : null;
+      items.push({ start: j, end: ends.get(j)!, marker });
+    }
+    if (!items.some((item) => item.marker)) continue;
+    const listOpen = state.md.renderer.renderToken(tokens, i, state.md.options);
+    const listClose = state.md.renderer.renderToken(tokens, end, state.md.options);
+    const orderedStart = tokens[i].tag === "ol" ? Number(tokens[i].attrGet("start") ?? 1) : null;
+    raw(i, "");
+    raw(end, "");
+    let taskId = 1;
+    for (let n = 0; n < items.length; n++) {
+      const item = items[n];
+      const isTask = !!item.marker;
+      const first = n === 0 || !!items[n - 1].marker !== isTask;
+      const last = n === items.length - 1 || !!items[n + 1].marker !== isTask;
+      if (item.marker) {
+        // The first paragraph is the checkbox label, even in a loose list.
+        tokens[item.start + 1].hidden = true;
+        tokens[ends.get(item.start + 1)!].hidden = true;
+        tokens[item.start + 2].children![0].content =
+          tokens[item.start + 2].children![0].content.slice(item.marker[0].length);
+        const status = item.marker[1].toLowerCase() === "x" ? "complete" : "incomplete";
+        raw(item.start, (first ? "<ac:task-list>" : "") +
+          `<ac:task><ac:task-id>${taskId++}</ac:task-id><ac:task-status>${status}</ac:task-status><ac:task-body>`);
+        raw(item.end, "</ac:task-body></ac:task>" + (last ? "</ac:task-list>" : ""));
+      } else {
+        // Keep ordinary siblings, splitting mixed lists into contiguous runs.
+        const open = state.md.renderer.renderToken(tokens, item.start, state.md.options);
+        const close = state.md.renderer.renderToken(tokens, item.end, state.md.options);
+        const groupOpen = orderedStart !== null && n > 0 ? `<ol start="${orderedStart + n}">\n` : listOpen;
+        raw(item.start, (first ? groupOpen : "") + open);
+        raw(item.end, close + (last ? listClose : ""));
+      }
+    }
+  }
+});
 
 // markdown-it writes `<br />\n`; Confluence keeps that newline as a leading
 // space of the next line (in storage and ADF), so write the break alone.
@@ -1198,10 +1256,6 @@ ${md.render(trimmedContent).trim()}
 
   result = restoreTableLayout(result);
 
-  // Convert task lists to Confluence ac:task-list format
-  // markdown-it-task-lists produces: <ul class="contains-task-list"><li class="task-list-item"><input type="checkbox" disabled> text</li></ul>
-  result = convertTaskListsToConfluence(result);
-
   // Replace placeholders with actual macro HTML. Later placeholders hold the
   // earlier ones (a status inside an info body), so restore outermost first.
   // Function replacers keep `$&`-like text in raw macro XML literal.
@@ -1214,52 +1268,6 @@ ${md.render(trimmedContent).trim()}
   for (let i = nested.length - 1; i >= 0; i--) restore(`<!--ATLCLI_NESTED_${i}-->`, nested[i]);
 
   return result;
-}
-
-/**
- * Convert HTML task lists (from markdown-it-task-lists) to Confluence ac:task-list format.
- * Input: <ul class="contains-task-list"><li class="task-list-item"><input type="checkbox" disabled> text</li></ul>
- * Output: <ac:task-list><ac:task><ac:task-id>1</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body>text</ac:task-body></ac:task></ac:task-list>
- */
-function convertTaskListsToConfluence(html: string): string {
-  // Match task list ULs - they have class="contains-task-list"
-  return html.replace(
-    /<ul class="contains-task-list">([\s\S]*?)<\/ul>/gi,
-    (_, listContent) => {
-      let taskId = 1;
-      const tasks: string[] = [];
-
-      // Match each task list item - checkbox attributes can be in any order
-      // With labelAfter: false, markdown-it-task-lists produces:
-      // <li class="task-list-item"><label><input class="..." checked="" disabled="" type="checkbox"> content</label></li>
-      const itemRegex = /<li class="task-list-item">\s*<label>\s*<input([^>]*)>\s*([\s\S]*?)<\/label>\s*<\/li>/gi;
-      let itemMatch;
-      while ((itemMatch = itemRegex.exec(listContent)) !== null) {
-        const attrs = itemMatch[1];
-        // Check if this is actually a checkbox (should always be, but verify)
-        if (!/type="checkbox"/i.test(attrs)) continue;
-        const isChecked = /\bchecked\b/i.test(attrs);
-        const status = isChecked ? "complete" : "incomplete";
-        // Get the task body content (after the checkbox, before </label>)
-        const body = itemMatch[2].trim();
-
-        tasks.push(
-          `<ac:task>` +
-          `<ac:task-id>${taskId++}</ac:task-id>` +
-          `<ac:task-status>${status}</ac:task-status>` +
-          `<ac:task-body>${body}</ac:task-body>` +
-          `</ac:task>`
-        );
-      }
-
-      if (tasks.length === 0) {
-        // No tasks found, return original
-        return `<ul class="contains-task-list">${listContent}</ul>`;
-      }
-
-      return `<ac:task-list>${tasks.join("")}</ac:task-list>`;
-    }
-  );
 }
 
 /**

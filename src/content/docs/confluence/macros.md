@@ -248,9 +248,15 @@ Native checkbox support:
 
 Converts to Confluence's native task list format with proper checkboxes.
 
-`wiki docs pull` preserves attributed native tasks, completion states, inline
-formatting, nesting and empty tasks. This is import support only: nested and
-empty tasks have separate Markdown-to-storage limitations. Review before pushing.
+`wiki docs pull` and `wiki docs push` preserve task completion, inline formatting,
+nesting and empty checkboxes. Pull also accepts attributes on native task elements.
+
+```markdown
+- [ ] Review **release notes**
+    - [x] Check [guide](https://example.com/guide) and `version`
+    - [ ]
+- [x]
+```
 
 ## Date Macro
 
