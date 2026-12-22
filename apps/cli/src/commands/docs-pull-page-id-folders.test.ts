@@ -11,7 +11,7 @@
  * (no Atlassian traffic, sandboxed HOME).
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,7 +54,14 @@ const PAGE = {
     lastUpdated: { when: "2026-07-20T00:00:00.000Z", by: { accountId: "acc-2", displayName: "Other Author" } },
   },
   metadata: { labels: { results: [] }, properties: {} },
-  body: { storage: { value: "<p>Body.</p>", representation: "storage" } },
+  body: { storage: { value: `<p>Body.</p>
+    <ac:task-list ac:local-id="list">
+      <ac:task ac:local-id="parent"><ac:task-status>incomplete</ac:task-status><ac:task-body>Parent <strong>bold</strong></ac:task-body></ac:task>
+      <ac:task-list ac:local-id="nested">
+        <ac:task><ac:task-status>complete</ac:task-status><ac:task-body><code>x &amp; y</code> <a href="https://example.com/?q=a>b&amp;c=2">link</a></ac:task-body></ac:task>
+      </ac:task-list>
+      <ac:task><ac:task-status>incomplete</ac:task-status><ac:task-body/></ac:task>
+    </ac:task-list>`, representation: "storage" } },
   _links: { base: "http://stub.invalid", webui: `/pages/${PAGE_ID}` },
 };
 
@@ -72,10 +79,14 @@ let writes: string[] = [];
 
 beforeAll(async () => {
   server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(req) {
       const pathname = new URL(req.url).pathname.replace(/^\/wiki/, "");
-      if (req.method !== "GET") writes.push(`${req.method} ${pathname}`);
+      if (req.method !== "GET") {
+        writes.push(`${req.method} ${pathname}`);
+        return new Response("Read-only fixture", { status: 405 });
+      }
 
       if (pathname === `/rest/api/content/${PAGE_ID}`) return Response.json(PAGE);
       if (pathname === `/rest/api/content/${PAGE_ID}/child/attachment`) return Response.json({ results: [], size: 0 });
@@ -136,13 +147,14 @@ async function markdownFiles(): Promise<string[]> {
 }
 
 describe("docs pull --page-id: only the page's ancestor path is materialized", () => {
-  it("writes the page and its ancestor folders, nothing else", async () => {
+  async function pull() {
     const proc = Bun.spawn(
-      [process.execPath, "--conditions=development", "run", CLI, "wiki", "docs", "pull", tree, "--page-id", PAGE_ID, "--skip-user-check"],
+      [process.execPath, "--conditions=development", "run", CLI, "wiki", "docs", "pull", tree, "--page-id", PAGE_ID, "--skip-user-check", "--json"],
       {
         cwd: tree,
         env: {
-          ...process.env,
+          PATH: process.env.PATH,
+          TMPDIR: process.env.TMPDIR,
           HOME: home,
           USERPROFILE: home,
           ATLCLI_API_TOKEN: "stub-token",
@@ -159,10 +171,26 @@ describe("docs pull --page-id: only the page's ancestor path is materialized", (
     ]);
 
     expect(exitCode, `${stdout}${stderr}`).toBe(0);
+  }
+
+  it("writes only the ancestor path, preserves nested tasks and replays unchanged", async () => {
+    await pull();
     expect(await markdownFiles()).toEqual([
       "area/index.md",
       "area/team/index.md",
       "area/team/target-page.md",
+    ]);
+    const markdown = await readFile(join(tree, "area/team/target-page.md"), "utf8");
+    expect(markdown.match(/^\s*[*+-] +\[[ x]\].*$/gm)?.map(line => line.trim())).toEqual([
+      "*   [ ]  Parent **bold**",
+      "*   [x]  `x & y` [link](https://example.com/?q=a\\>b&c=2)",
+      "*   [ ]",
+    ]);
+    expect(markdown).toMatch(/^    [*+-] +\[x\]/m);
+    await pull();
+    expect(await readFile(join(tree, "area/team/target-page.md"), "utf8")).toBe(markdown);
+    expect(await markdownFiles()).toEqual([
+      "area/index.md", "area/team/index.md", "area/team/target-page.md",
     ]);
     expect(writes).toEqual([]);
   }, 90_000);

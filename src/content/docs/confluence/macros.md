@@ -248,6 +248,16 @@ Native checkbox support:
 
 Converts to Confluence's native task list format with proper checkboxes.
 
+`wiki docs pull` and `wiki docs push` preserve task completion, inline formatting,
+nesting and empty checkboxes. Pull also accepts attributes on native task elements.
+
+```markdown
+- [ ] Review **release notes**
+    - [x] Check [guide](https://example.com/guide) and `version`
+    - [ ]
+- [x]
+```
+
 ## Date Macro
 
 Insert formatted dates:
